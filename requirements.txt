@@ -1,0 +1,6 @@
+# Fase 1: vision clasica en CPU. No requiere CUDA ni cuDNN.
+numpy>=1.26
+opencv-python>=4.8
+scikit-learn>=1.3
+pandas>=2.0
+joblib>=1.3

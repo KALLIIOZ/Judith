@@ -1,0 +1,18 @@
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.vscode/
+.idea/
+
+# Datos y artefactos locales
+dataset/
+INRIAPerson/
+Judith.zip
+*.tar
+logs/*.csv
+models/*.joblib
+models/*.metrics.json
+output/
+*.avi
+*.mp4
