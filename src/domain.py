@@ -156,6 +156,56 @@ class ActivityState:
 
 
 @dataclass(frozen=True)
+class OpticalFlowResult:
+    """Velocidad vertical estimada con flujo optico y patron de caida.
+
+    ``vertical_speed_body_heights_s`` es positivo cuando el movimiento va hacia
+    abajo en la imagen. ``fall_pattern`` indica que se observo un pico
+    descendente seguido de una detencion; ``alert_triggered`` es verdadero solo
+    en el frame en que se emite una nueva alerta (respeta el cooldown).
+    """
+
+    method: str
+    available: bool
+    valid: bool
+    points: int
+    mean_dx_px: float | None
+    mean_dy_px: float | None
+    vertical_speed_body_heights_s: float | None
+    magnitude_body_heights_s: float | None
+    body_length_px: float | None
+    downward: bool
+    peak_detected: bool
+    fall_pattern: bool
+    alert_triggered: bool
+    peak_vertical_speed: float | None
+    seconds_since_peak: float | None
+    stopped_after_peak: bool
+    reason: str
+
+
+class Posture(str, Enum):
+    """Postura estimada por el clasificador o por la regla de respaldo."""
+
+    UNKNOWN = "unknown"
+    STANDING = "standing"
+    SITTING = "sitting"
+    LYING = "lying"
+
+
+@dataclass(frozen=True)
+class PostureState:
+    """Postura estable (suavizada) y prediccion instantanea del modelo."""
+
+    label: Posture
+    raw_label: Posture
+    confidence: float | None
+    changed: bool
+    source: str
+    reason: str
+
+
+@dataclass(frozen=True)
 class MonitoringEvent:
     """Evento discreto que se escribe en el CSV de eventos."""
 
@@ -176,6 +226,9 @@ class FrameAnalysis:
     geometry: SilhouetteGeometry | None
     geometry_stale: bool
     activity: ActivityState
+    flow: OpticalFlowResult
+    posture: PostureState
+    session_id: int
     session_active: bool
     session_duration_s: float
     events: tuple[MonitoringEvent, ...]

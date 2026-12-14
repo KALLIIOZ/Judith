@@ -25,11 +25,14 @@ from src.domain import (
     FrameAnalysis,
     MonitoringEvent,
     PersonDetection,
+    Posture,
 )
 from src.events import AnalysisLogger
 from src.geometry import GeometryExtractor
 from src.motion import MotionDetector
+from src.optical_flow import OpticalFlowAnalyzer
 from src.person import PersonDetector
+from src.posture import PostureClassifier
 
 logger = logging.getLogger(__name__)
 
@@ -44,9 +47,14 @@ class PipelineStats:
     events: int = 0
     activity_changes: int = 0
     horizontal_alerts: int = 0
+    fall_alerts: int = 0
+    posture_changes: int = 0
+    flow_runs: int = 0
     hog_runs: int = 0
     hog_positive_frames: int = 0
     backend: str = "none"
+    flow_method: str = "none"
+    posture_backend: str = "heuristic"
 
 
 class MonitoringPipeline:
@@ -59,6 +67,8 @@ class MonitoringPipeline:
         self._geometry = GeometryExtractor(config.geometry)
         self._speed = SpeedEstimator(config.activity)
         self._activity = ActivityClassifier(config.activity)
+        self._flow = OpticalFlowAnalyzer(config.optical_flow)
+        self._posture = PostureClassifier(config.posture)
         self._logger = AnalysisLogger(config.logging)
 
         self._session_active = False
@@ -73,8 +83,14 @@ class MonitoringPipeline:
         self._last_geometry = None
         self._last_geometry_ts: float | None = None
         self._last_activity = Activity.ABSENT
+        self._last_posture = Posture.UNKNOWN
+        self._session_id = 0
         self._hog_countdown = 0
-        self._stats = PipelineStats(backend=self._person.backend)
+        self._stats = PipelineStats(
+            backend=self._person.backend,
+            flow_method=self._flow.method,
+            posture_backend=self._posture.backend,
+        )
 
         if not self._person.available:
             logger.warning(
@@ -180,6 +196,9 @@ class MonitoringPipeline:
         self._last_geometry = None
         self._last_geometry_ts = None
         self._speed.reset()
+        self._flow.reset()
+        self._posture.reset()
+        self._last_posture = Posture.UNKNOWN
         self._hog_countdown = 0
         return event
 
@@ -203,7 +222,11 @@ class MonitoringPipeline:
             self._session_active = True
             self._session_started_ts = timestamp
             self._last_seen_ts = timestamp
+            self._session_id += 1
             self._hog_countdown = 0
+            self._flow.reset()
+            self._posture.reset()
+            self._last_posture = Posture.UNKNOWN
             self._stats.sessions_started += 1
             events.append(
                 MonitoringEvent(
@@ -299,6 +322,29 @@ class MonitoringPipeline:
             and timestamp - self._last_hog_ts
             <= self._config.activity.upright_ttl_s
         )
+
+        # 7. Flujo optico: velocidad vertical dentro de la caja del sujeto.
+        if self._session_active and subject_box is not None:
+            flow = self._flow.update(frame, timestamp, subject_box, motion.mask)
+            if flow.valid:
+                self._stats.flow_runs += 1
+        else:
+            flow = self._flow.idle_result("Sin sesion o sujeto para medir flujo")
+
+        # 8. Postura: modelo SVM/RandomForest si existe; si no, heuristica.
+        posture = self._posture.update(
+            timestamp=timestamp,
+            session_active=self._session_active,
+            geometry=geometry,
+            geometry_fresh=geometry is not None and not geometry_stale,
+            speed=speed,
+            flow=flow,
+            upright_confirmed=upright_recent,
+            frame_width=frame_w,
+            frame_height=frame_h,
+        )
+
+        # 9. Actividad: fusion de HOG, velocidad y geometria.
         previous_activity = self._last_activity
         activity = self._activity.update(
             timestamp=timestamp,
@@ -323,6 +369,25 @@ class MonitoringPipeline:
                     ),
                 )
             )
+
+        previous_posture = self._last_posture
+        if (
+            posture.changed
+            and posture.label
+            in (Posture.STANDING, Posture.SITTING, Posture.LYING)
+        ):
+            self._stats.posture_changes += 1
+            events.append(
+                MonitoringEvent(
+                    name="posture_change",
+                    note=(
+                        f"{previous_posture.value} -> {posture.label.value}; "
+                        f"{posture.reason}"
+                    ),
+                )
+            )
+        self._last_posture = posture.label
+
         if activity.alert_triggered:
             self._stats.horizontal_alerts += 1
             events.append(
@@ -331,6 +396,32 @@ class MonitoringPipeline:
                     note=(
                         f"Postura horizontal sostenida durante "
                         f"{activity.horizontal_for_s:.1f}s; revisar imagen"
+                    ),
+                )
+            )
+
+        # La alerta de caida se agrega al final para que el HUD la muestre
+        # como ultimo evento del frame.
+        if flow.alert_triggered:
+            self._stats.fall_alerts += 1
+            peak_text = (
+                "--"
+                if flow.peak_vertical_speed is None
+                else f"{flow.peak_vertical_speed:.2f}"
+            )
+            current_text = (
+                "--"
+                if flow.vertical_speed_body_heights_s is None
+                else f"{flow.vertical_speed_body_heights_s:.2f}"
+            )
+            events.append(
+                MonitoringEvent(
+                    name="fall_alert",
+                    note=(
+                        "Patron pico descendente + detencion: "
+                        f"pico {peak_text} alturas/s, actual {current_text} "
+                        f"alturas/s, postura {posture.label.value}. "
+                        "Heuristico; revisar imagen"
                     ),
                 )
             )
@@ -352,6 +443,9 @@ class MonitoringPipeline:
             geometry=geometry,
             geometry_stale=geometry_stale,
             activity=activity,
+            flow=flow,
+            posture=posture,
+            session_id=self._session_id,
             session_active=self._session_active,
             session_duration_s=session_duration,
             events=tuple(events),

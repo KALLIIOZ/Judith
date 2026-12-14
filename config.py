@@ -101,6 +101,71 @@ class ActivityConfig:
 
 
 @dataclass(frozen=True)
+class OpticalFlowConfig:
+    """Flujo optico para estimar la velocidad vertical de una caida.
+
+    El flujo se mide dentro de la caja de la persona y se normaliza por su
+    longitud corporal (el lado mayor de la caja), de modo que el resultado se
+    expresa en "alturas de cuerpo por segundo". Un patron de caida es un pico
+    descendente fuerte seguido de una detencion rapida. Es una heuristica, no
+    un detector de caidas validado.
+    """
+
+    enabled: bool = True
+    # "farneback" = flujo denso (recomendado); "lk" = Lucas-Kanade disperso;
+    # "none" = desactivado.
+    method: str = "farneback"
+
+    # Para ahorrar CPU se calcula sobre una copia reducida del frame.
+    process_scale: float = 0.50
+    max_process_width: int = 640
+    min_body_length_px: int = 24
+    min_points: int = 12
+    max_points: int = 180
+    mask_min_pixels: int = 30
+    reset_gap_s: float = 1.5
+
+    # Farneback.
+    farneback_pyr_scale: float = 0.5
+    farneback_levels: int = 3
+    farneback_winsize: int = 15
+    farneback_iterations: int = 3
+    farneback_poly_n: int = 5
+    farneback_poly_sigma: float = 1.1
+
+    # Lucas-Kanade disperso.
+    lk_win_size: int = 21
+    lk_max_level: int = 3
+    lk_quality: float = 0.01
+    lk_min_distance: float = 4.0
+    lk_max_error: float = 30.0
+
+    # Patron pico descendente -> detencion. Valores en alturas de cuerpo/s.
+    fall_peak_speed: float = 1.60
+    fall_stop_speed: float = 0.35
+    fall_min_peak_age_s: float = 0.10
+    fall_max_peak_age_s: float = 1.50
+    fall_pattern_hold_s: float = 2.00
+    fall_alert_cooldown_s: float = 6.00
+    still_speed: float = 0.05
+
+
+@dataclass(frozen=True)
+class PostureConfig:
+    """Clasificador de postura (SVM/RandomForest) y su respaldo heuristico."""
+
+    custom_model_path: Path = PROJECT_ROOT / "models" / "posture_classifier.joblib"
+    use_custom_model: bool = True
+    # Si el modelo no supera esta confianza, la prediccion pasa a UNKNOWN.
+    min_confidence: float = 0.45
+    # Frames consecutivos para confirmar un cambio de postura estable.
+    confirm_frames: int = 5
+    # Reglas usadas solo cuando no hay modelo entrenado.
+    lying_aspect_ratio: float = 1.20
+    lying_tilt_deg: float = 65.0
+
+
+@dataclass(frozen=True)
 class LoggingConfig:
     """Rutas de salida. ``features_path=None`` desactiva el CSV por frame."""
 
@@ -117,4 +182,6 @@ class AppConfig:
     person: PersonConfig = field(default_factory=PersonConfig)
     geometry: GeometryConfig = field(default_factory=GeometryConfig)
     activity: ActivityConfig = field(default_factory=ActivityConfig)
+    optical_flow: OpticalFlowConfig = field(default_factory=OpticalFlowConfig)
+    posture: PostureConfig = field(default_factory=PostureConfig)
     logging: LoggingConfig = field(default_factory=LoggingConfig)

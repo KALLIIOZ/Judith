@@ -21,7 +21,7 @@ from src.pipeline import MonitoringPipeline
 from src.video import VideoSource, create_video_writer
 from src.visualization import Visualizer
 
-WINDOW_NAME = "Monitor de presencia - fase 1"
+WINDOW_NAME = "Monitor de presencia y postura - fase 1"
 LOGGER = logging.getLogger("main")
 
 
@@ -35,8 +35,8 @@ def _parse_source(value: str) -> str | int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
-            "Fase 1 del monitor: MOG2 + HOG/SVM + geometria de silueta "
-            "(Hu, elipse, aspecto, inclinacion y centroide)."
+            "Fase 1 del monitor: MOG2 + HOG/SVM + geometria de silueta + "
+            "flujo optico para caidas + clasificador de postura."
         )
     )
     parser.add_argument(
@@ -54,6 +54,46 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-custom-model",
         action="store_true",
         help="No cargar el modelo propio; permite usar el HOG de OpenCV 4.",
+    )
+    parser.add_argument(
+        "--posture-model",
+        type=Path,
+        default=None,
+        help=(
+            "Ruta del clasificador de postura .joblib (SVM o RandomForest). "
+            "Por defecto models/posture_classifier.joblib."
+        ),
+    )
+    parser.add_argument(
+        "--no-posture-model",
+        action="store_true",
+        help="No cargar el modelo de postura; usar la regla geometrica.",
+    )
+    parser.add_argument(
+        "--flow-method",
+        choices=["farneback", "lk", "none"],
+        default=None,
+        help=(
+            "Flujo optico: farneback (denso), lk (Lucas-Kanade disperso) o "
+            "none. Por defecto farneback."
+        ),
+    )
+    parser.add_argument(
+        "--no-flow",
+        action="store_true",
+        help="Desactiva el analisis de flujo optico y de caidas.",
+    )
+    parser.add_argument(
+        "--fall-peak-speed",
+        type=float,
+        default=None,
+        help="Umbral de pico descendente en alturas de cuerpo/s (por defecto 1.60).",
+    )
+    parser.add_argument(
+        "--fall-stop-speed",
+        type=float,
+        default=None,
+        help="Umbral de detencion tras el pico en alturas de cuerpo/s (por defecto 0.35).",
     )
     parser.add_argument(
         "--events-csv",
@@ -111,6 +151,26 @@ def build_config(args: argparse.Namespace) -> AppConfig:
         person = replace(person, use_custom_model=False)
     config = replace(config, person=person)
 
+    posture = config.posture
+    if args.posture_model is not None:
+        posture = replace(
+            posture, custom_model_path=args.posture_model.expanduser().resolve()
+        )
+    if args.no_posture_model:
+        posture = replace(posture, use_custom_model=False)
+    config = replace(config, posture=posture)
+
+    flow = config.optical_flow
+    if args.flow_method is not None:
+        flow = replace(flow, method=args.flow_method)
+    if args.no_flow:
+        flow = replace(flow, enabled=False)
+    if args.fall_peak_speed is not None:
+        flow = replace(flow, fall_peak_speed=float(args.fall_peak_speed))
+    if args.fall_stop_speed is not None:
+        flow = replace(flow, fall_stop_speed=float(args.fall_stop_speed))
+    config = replace(config, optical_flow=flow)
+
     logging_config = config.logging
     if args.events_csv is not None:
         logging_config = replace(
@@ -134,9 +194,14 @@ def _print_summary(pipeline: MonitoringPipeline, output: Path | None) -> None:
     print(f"  Sesiones cerradas : {stats.sessions_closed}")
     print(f"  Eventos detectados: {stats.events}")
     print(f"  Cambios actividad : {stats.activity_changes}")
+    print(f"  Cambios postura   : {stats.posture_changes}")
     print(f"  Alertas horizont. : {stats.horizontal_alerts}")
+    print(f"  Alertas de caida  : {stats.fall_alerts}")
+    print(f"  Frames con flujo  : {stats.flow_runs}")
     print(f"  Ejecuciones HOG   : {stats.hog_runs}")
     print(f"  Backend HOG       : {stats.backend}")
+    print(f"  Backend postura   : {stats.posture_backend}")
+    print(f"  Metodo flujo      : {stats.flow_method}")
     print(f"  Filas de eventos  : {pipeline.logger.event_count}")
     print(f"  Filas features    : {pipeline.logger.feature_count}")
     if output is not None:
@@ -163,9 +228,24 @@ def run(args: argparse.Namespace) -> int:
         print("Monitor de presencia y postura - fase 1")
         print(f"Fuente           : {source.source_label}")
         print(f"Backend HOG+SVM  : {pipeline.stats.backend}")
+        print(f"Backend postura  : {pipeline.stats.posture_backend}")
+        flow_enabled = (
+            config.optical_flow.enabled
+            and config.optical_flow.method.strip().lower() != "none"
+        )
+        flow_status = (
+            config.optical_flow.method if flow_enabled else "deshabilitado"
+        )
+        print(f"Flujo optico     : {flow_status}")
+        print(
+            "Umbral caida     : pico >= "
+            f"{config.optical_flow.fall_peak_speed:.2f} alt/s, "
+            f"detencion <= {config.optical_flow.fall_stop_speed:.2f} alt/s"
+        )
         print(f"Eventos CSV      : {config.logging.events_path}")
         print(f"Features CSV     : {config.logging.features_path}")
         print(f"Modelo HOG       : {config.person.custom_model_path}")
+        print(f"Modelo postura   : {config.posture.custom_model_path}")
         print("=" * 72)
         if pipeline.stats.backend == "none":
             print(
@@ -174,6 +254,17 @@ def run(args: argparse.Namespace) -> int:
                 "       Entrena una vez siguiendo training/README_TRAINING.md "
                 "o usa OpenCV 4."
             )
+        if (
+            config.posture.use_custom_model
+            and not config.posture.custom_model_path.exists()
+        ):
+            print(
+                "Aviso: no hay modelo de postura entrenado; se usara la regla "
+                "geometrica.\n"
+                "       Entrena con training/train_posture_classifier.py."
+            )
+        if not flow_enabled:
+            print("Aviso: flujo optico desactivado; no habra alertas de caida.")
 
         visualizer = Visualizer()
         if not no_display:

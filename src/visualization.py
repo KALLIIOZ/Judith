@@ -8,7 +8,7 @@ import time
 import cv2
 import numpy as np
 
-from src.domain import Activity, FrameAnalysis
+from src.domain import Activity, FrameAnalysis, Posture
 
 # BGR
 _COLOR_WHITE = (245, 245, 245)
@@ -35,6 +35,27 @@ _ACTIVITY_COLOR = {
     Activity.STANDING: _COLOR_GREEN,
     Activity.WALKING: _COLOR_CYAN,
     Activity.HORIZONTAL: _COLOR_RED,
+}
+
+_POSTURE_TEXT = {
+    Posture.UNKNOWN: "No determinada",
+    Posture.STANDING: "De pie",
+    Posture.SITTING: "Sentada",
+    Posture.LYING: "Acostada",
+}
+
+_POSTURE_COLOR = {
+    Posture.UNKNOWN: _COLOR_ORANGE,
+    Posture.STANDING: _COLOR_GREEN,
+    Posture.SITTING: _COLOR_YELLOW,
+    Posture.LYING: _COLOR_RED,
+}
+
+_POSTURE_SOURCE_TEXT = {
+    "custom-svm": "SVM",
+    "custom-random-forest": "RandomForest",
+    "heuristic": "heuristica",
+    "none": "sin modelo",
 }
 
 _BACKEND_TEXT = {
@@ -75,7 +96,9 @@ class Visualizer:
             "session_start": "Entrada detectada",
             "session_end": "Salida detectada",
             "activity_change": f"Actividad: {_ACTIVITY_TEXT[analysis.activity.label]}",
+            "posture_change": f"Postura: {_POSTURE_TEXT[analysis.posture.label]}",
             "horizontal_alert": "POSTURA HORIZONTAL SOSTENIDA - REVISAR",
+            "fall_alert": "POSIBLE CAIDA POR FLUJO - REVISAR",
         }.get(event.name, "")
         if text:
             self._banner_text = text
@@ -194,6 +217,42 @@ class Visualizer:
             )
             cv2.line(image, start, end, _COLOR_CYAN, 2, cv2.LINE_AA)
 
+    def _draw_flow(self, image: np.ndarray, analysis: FrameAnalysis) -> None:
+        """Dibuja una flecha con la direccion del flujo medio del sujeto."""
+        flow = analysis.flow
+        box = analysis.subject_box
+        if not flow.valid or box is None:
+            return
+        if flow.mean_dx_px is None or flow.mean_dy_px is None:
+            return
+
+        cx, cy = box.center
+        dx = float(flow.mean_dx_px) * 3.0
+        dy = float(flow.mean_dy_px) * 3.0
+        length = math.hypot(dx, dy)
+        max_length = max(24.0, box.h * 0.55)
+        if length > max_length and length > 1e-6:
+            factor = max_length / length
+            dx *= factor
+            dy *= factor
+        if length < 2.0:
+            return
+        color = _COLOR_RED if flow.fall_pattern else _COLOR_CYAN
+        start = (int(round(cx)), int(round(cy)))
+        end = (int(round(cx + dx)), int(round(cy + dy)))
+        cv2.arrowedLine(image, start, end, color, 2, cv2.LINE_AA, tipLength=0.25)
+        if flow.vertical_speed_body_heights_s is not None:
+            cv2.putText(
+                image,
+                f"{flow.vertical_speed_body_heights_s:+.2f} alt/s",
+                (end[0] + 4, max(14, end[1] - 4)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.40,
+                color,
+                1,
+                cv2.LINE_AA,
+            )
+
     def render(self, frame: np.ndarray, analysis: FrameAnalysis) -> np.ndarray:
         """Devuelve una copia anotada del frame."""
         image = frame.copy()
@@ -240,16 +299,19 @@ class Visualizer:
             subject_color = (
                 _COLOR_GREEN if analysis.subject_source == "hog-svm" else _COLOR_ORANGE
             )
+            if analysis.flow.fall_pattern:
+                subject_color = _COLOR_RED
             cv2.rectangle(
                 image,
                 (subject.x, subject.y),
                 (subject.x2, subject.y2),
                 subject_color,
-                2,
+                3 if analysis.flow.fall_pattern else 2,
                 cv2.LINE_AA,
             )
 
         self._draw_geometry(image, analysis)
+        self._draw_flow(image, analysis)
 
         # Panel de estado.
         backend_text = _BACKEND_TEXT.get(
@@ -270,15 +332,29 @@ class Visualizer:
         speed_text = (
             "--"
             if activity.speed_body_heights_s is None
-            else f"{activity.speed_body_heights_s:.2f} alturas/s"
+            else f"{activity.speed_body_heights_s:.2f} alt/s"
         )
+        flow = analysis.flow
+        if not flow.available:
+            flow_text = "apagado"
+        elif not flow.valid or flow.vertical_speed_body_heights_s is None:
+            flow_text = "--"
+        else:
+            flow_text = f"{flow.vertical_speed_body_heights_s:+.2f} alt/s"
+            if flow.peak_vertical_speed is not None:
+                flow_text += f" (pico {flow.peak_vertical_speed:.2f})"
+        posture = analysis.posture
+        posture_text = _POSTURE_TEXT[posture.label]
+        if posture.confidence is not None:
+            posture_text += f" ({posture.confidence:.2f})"
+        posture_source = _POSTURE_SOURCE_TEXT.get(posture.source, posture.source)
         hu_text = "--"
         if analysis.geometry is not None:
             hu = analysis.geometry.hu_moments_log
             hu_text = f"Hu1: {hu[0]:.2f}   Hu2: {hu[1]:.2f}   Hu3: {hu[2]:.2f}"
 
         lines = [
-            ("Monitor de presencia - fase 1", _COLOR_WHITE),
+            ("Monitor de presencia y postura - fase 1", _COLOR_WHITE),
             (
                 f"FPS proc: {fps:4.1f}   Presencia: "
                 f"{'SI' if analysis.session_active else 'NO'}",
@@ -286,14 +362,26 @@ class Visualizer:
             ),
             (f"Actividad: {_ACTIVITY_TEXT[activity.label]}", activity_color),
             (f"HOG: {backend_text}", backend_color),
-            (f"Velocidad: {speed_text}", _COLOR_WHITE),
+            (f"Velocidad: {speed_text}   Flujo Y: {flow_text}", _COLOR_WHITE),
+            (
+                f"Postura: {posture_text}   Fuente: {posture_source}",
+                _POSTURE_COLOR[posture.label],
+            ),
             (geometry_text, _COLOR_WHITE),
             (hu_text, _COLOR_WHITE),
         ]
         panel_bottom = self._draw_panel(image, lines)
 
-        # Aviso de postura horizontal sostenida.
-        if activity.horizontal_alert:
+        # Aviso de caida por patron de flujo (prioritario).
+        if flow.fall_pattern:
+            self._draw_banner(
+                image,
+                "POSIBLE CAIDA POR FLUJO - REVISAR",
+                y=image.shape[0] - 56,
+                background=(20, 20, 190),
+                color=_COLOR_WHITE,
+            )
+        elif activity.horizontal_alert:
             self._draw_banner(
                 image,
                 "POSTURA HORIZONTAL SOSTENIDA - REVISAR",
@@ -306,7 +394,7 @@ class Visualizer:
         if self._banner_text and time.monotonic() <= self._banner_until:
             banner_color = (
                 (20, 20, 190)
-                if "HORIZONTAL" in self._banner_text
+                if ("HORIZONTAL" in self._banner_text or "CAIDA" in self._banner_text)
                 else (40, 50, 40)
             )
             self._draw_banner(

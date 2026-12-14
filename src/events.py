@@ -1,11 +1,15 @@
 """Registro de eventos y features en CSV mediante pandas.
 
 - ``events.csv``: una fila por evento (entrada, salida, cambio de actividad,
-  alerta de postura horizontal). Es el archivo pensado para revisar el dia.
-- ``features.csv``: opcional, una fila por frame. Sirve como base para
-  entrenar un clasificador de postura/caidas en una fase posterior.
+  cambio de postura, alerta horizontal o patron de caida). Es el archivo
+  pensado para revisar el dia.
+- ``features.csv``: opcional, una fila por frame. Incluye geometria, flujo
+  optico y la prediccion de postura; sirve como base para etiquetar y entrenar
+  el clasificador de postura.
 
 Se usa ``utf-8-sig`` para que Excel en Windows abra los acentos correctamente.
+Si un CSV existente tiene un esquema anterior, se renombra antes de escribir
+para no mezclar columnas.
 """
 
 from __future__ import annotations
@@ -67,6 +71,27 @@ FRAME_COLUMNS: list[str] = [
     "hu_5",
     "hu_6",
     "hu_7",
+    "session_id",
+    "frame_width",
+    "frame_height",
+    "flow_method",
+    "flow_valid",
+    "flow_points",
+    "flow_dx_px",
+    "flow_dy_px",
+    "flow_vertical_body_heights_s",
+    "flow_magnitude_body_heights_s",
+    "flow_downward",
+    "flow_peak_body_heights_s",
+    "flow_seconds_since_peak",
+    "flow_stopped_after_peak",
+    "flow_fall_pattern",
+    "fall_alert",
+    "posture_prediction",
+    "posture_raw_prediction",
+    "posture_confidence",
+    "posture_source",
+    "posture_changed",
 ]
 
 
@@ -88,6 +113,7 @@ class AnalysisLogger:
         self._feature_rows = 0
         self._disabled = False
         self._error_logged = False
+        self._schema_checked: set[Path] = set()
 
     @property
     def event_count(self) -> int:
@@ -170,6 +196,35 @@ class AnalysisLogger:
                 analysis.activity.horizontal_for_s, 2
             ),
             "horizontal_alert": int(analysis.activity.horizontal_alert),
+            "session_id": analysis.session_id,
+            "frame_width": int(analysis.motion.mask.shape[1]),
+            "frame_height": int(analysis.motion.mask.shape[0]),
+            "flow_method": analysis.flow.method,
+            "flow_valid": int(analysis.flow.valid),
+            "flow_points": int(analysis.flow.points),
+            "flow_dx_px": _rounded(analysis.flow.mean_dx_px),
+            "flow_dy_px": _rounded(analysis.flow.mean_dy_px),
+            "flow_vertical_body_heights_s": _rounded(
+                analysis.flow.vertical_speed_body_heights_s
+            ),
+            "flow_magnitude_body_heights_s": _rounded(
+                analysis.flow.magnitude_body_heights_s
+            ),
+            "flow_downward": int(analysis.flow.downward),
+            "flow_peak_body_heights_s": _rounded(
+                analysis.flow.peak_vertical_speed
+            ),
+            "flow_seconds_since_peak": _rounded(
+                analysis.flow.seconds_since_peak, 2
+            ),
+            "flow_stopped_after_peak": int(analysis.flow.stopped_after_peak),
+            "flow_fall_pattern": int(analysis.flow.fall_pattern),
+            "fall_alert": int(analysis.flow.alert_triggered),
+            "posture_prediction": analysis.posture.label.value,
+            "posture_raw_prediction": analysis.posture.raw_label.value,
+            "posture_confidence": _rounded(analysis.posture.confidence),
+            "posture_source": analysis.posture.source,
+            "posture_changed": int(analysis.posture.changed),
         }
 
         hu_log = geometry.hu_moments_log if geometry is not None else None
@@ -179,10 +234,43 @@ class AnalysisLogger:
             )
         return row
 
+    def _prepare_path(self, path: Path) -> bool:
+        """Valida el esquema una vez; rota un CSV viejo en lugar de corromperlo."""
+        if path in self._schema_checked:
+            return True
+        self._schema_checked.add(path)
+        if not path.exists() or path.stat().st_size == 0:
+            return True
+        try:
+            header = pd.read_csv(path, nrows=0, encoding="utf-8-sig")
+            existing = [str(column) for column in header.columns]
+            if existing == FRAME_COLUMNS:
+                return True
+            stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+            backup = path.with_name(f"{path.stem}.legacy-{stamp}{path.suffix}")
+            path.rename(backup)
+            logger.warning(
+                "El CSV %s tenia un esquema anterior; se conservo en %s y se "
+                "creara uno nuevo.",
+                path,
+                backup,
+            )
+            return True
+        except Exception:
+            logger.exception(
+                "No se pudo validar el esquema del CSV %s; no se escribira para "
+                "evitar mezclar columnas.",
+                path,
+            )
+            return False
+
     def _append_rows(
         self, rows: list[dict[str, Any]], path: Path, label: str
     ) -> bool:
         if self._disabled or not rows:
+            return False
+        if not self._prepare_path(path):
+            self._disabled = True
             return False
         try:
             path.parent.mkdir(parents=True, exist_ok=True)

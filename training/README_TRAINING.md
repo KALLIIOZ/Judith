@@ -1,7 +1,13 @@
-# Entrenamiento de HOG + SVM
+# Entrenamiento de los modelos
 
-Esta guia explica como crear `models/hog_svm.joblib`, el modelo que confirma
-personas erguidas en esta fase.
+Esta guia explica como crear:
+
+- `models/hog_svm.joblib`: el modelo que confirma personas erguidas;
+- `models/posture_classifier.joblib`: el clasificador de postura
+  (`standing` / `sitting` / `lying`).
+
+El flujo optico no se entrena: se calibran sus umbrales con videos de la
+habitacion real (ver la seccion 9).
 
 ## 1. Hace falta entrenar?
 
@@ -32,12 +38,13 @@ Para **esta fase**:
 
 Por lo tanto:
 
-- **No instales CUDA ni cuDNN para entrenar este modelo.** No aportan velocidad
-  aqui y pueden romper el entorno.
+- **No instales CUDA ni cuDNN para entrenar estos modelos.** No aportan
+  velocidad aqui y pueden romper el entorno.
 - Google Colab con runtime **CPU** es suficiente. Si Colab te asigna GPU, el
   entrenamiento igualmente usara CPU; no pasa nada.
-- Una tarjeta NVIDIA no hace mas rapido `LinearSVC` ni el HOG de este proyecto.
-  En la seccion 9 dejo notas para una fase futura con modelos profundos.
+- Una tarjeta NVIDIA no hace mas rapido `LinearSVC`, el HOG de este proyecto,
+  el SVM/RandomForest de postura ni el flujo optico. En la seccion 10 dejo
+  notas para una fase futura con modelos profundos.
 
 ## 3. Formato del dataset
 
@@ -196,7 +203,7 @@ El script imprime:
 
 ## 5. Entrenamiento en Google Colab (paso a paso)
 
-No hace falta GPU. Usa runtime CPU.
+No hace falta GPU ni CUDA/cuDNN. Usa runtime CPU.
 
 ### 5.1 Preparar el proyecto
 
@@ -338,21 +345,163 @@ aumentan los falsos positivos.
 ## 8. Verificacion rapida sin camara
 
 ```powershell
-python -m unittest discover -s tests -v
+.\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
-Y prueba el modelo con un video:
+Las pruebas cubren HOG, geometria, actividad, MOG2, flujo Farneback/Lucas-
+Kanade, estado pico+detencion, features y carga de modelos de postura, respaldo
+heuristico y columnas del CSV del pipeline.
+
+Y prueba los modelos con un video:
 
 ```powershell
-python main.py --source "C:\ruta\prueba.mp4" --no-display `
+.\.venv\Scripts\python.exe main.py --source "C:\ruta\prueba.mp4" --no-display `
   --max-frames 300 `
   --events-csv logs/events.csv `
-  --features-csv logs/features.csv
+  --features-csv logs/features.csv `
+  --posture-model models/posture_classifier.joblib
 ```
 
 Revisa que el HUD/CSV muestre detecciones y que el backend sea el esperado.
 
-## 9. Notas sobre NVIDIA, CUDA y cuDNN (solo fase futura)
+## 9. Clasificador de postura (SVM o RandomForest)
+
+El clasificador estima `standing`, `sitting` o `lying` con 21 features de
+geometria, velocidad y flujo optico. No detecta caidas por si solo: la caida se
+estima con el patron de flujo (`fall_alert`). Un `lying` puede ser una cama o un
+sofa; es una senal para revisar, no un diagnostico.
+
+### 9.1 Recolectar ejemplos
+
+Activa `features.csv` y graba sesiones variadas con una persona consentida:
+
+```powershell
+.\.venv\Scripts\python.exe main.py --source 0 --no-display `
+  --features-csv logs/features.csv
+```
+
+Incluye, con la misma camara y angulo que usaras en produccion:
+
+- de pie y caminando en distintas zonas de la habitacion;
+- sentada en sillon/silla, con y sin respaldo;
+- acostada en cama y, si es seguro, simulaciones de estar en el suelo;
+- distinta ropa, luz, hora y distancia a la camara.
+
+Etiqueta solo frames con `session_active=1` y `geometry_stale=0` (el script
+descarta el resto por defecto). Evita etiquetar frames borrosos o donde la
+persona esta parcialmente fuera de cuadro.
+
+### 9.2 Etiquetar
+
+Opcion A: agrega una columna `posture_label` al `features.csv` con valores
+`standing`, `sitting` o `lying`. Se aceptan alias como `de pie`, `sentada`,
+`acostada` o `tumbada`.
+
+Opcion B (recomendada para no editar el CSV grande): crea `dataset/labels.csv`
+con:
+
+```csv
+session_id,frame_index,posture_label
+1,120,standing
+1,121,standing
+1,240,sitting
+2,80,lying
+```
+
+`session_id` evita mezclar frames del mismo numero en grabaciones distintas.
+Si no existe, el script une solo por `frame_index`; en ese caso usa un CSV por
+video.
+
+Importante: `session_id` se reinicia cada vez que arranca `main.py`. Para
+etiquetar con un CSV aparte, usa **un `features.csv` por grabacion** (o reinicia
+el archivo en cada corrida) y su `labels.csv` correspondiente; asi las claves
+`session_id`/`frame_index` no se repiten entre grabaciones distintas. Si agregas
+la etiqueta directamente a un unico CSV grande, este problema no aplica.
+
+Sugerencia: etiqueta bloques de frames consecutivos y verifica visualmente en
+el video que la etiqueta coincide con la postura real.
+
+### 9.3 Entrenar
+
+```powershell
+.\.venv\Scripts\python.exe training\train_posture_classifier.py `
+  --csv logs/features.csv `
+  --labels-csv dataset/labels.csv `
+  --model-type svm `
+  --output models/posture_classifier.joblib
+```
+
+Para RandomForest:
+
+```powershell
+.\.venv\Scripts\python.exe training\train_posture_classifier.py `
+  --csv logs/features.csv `
+  --labels-csv dataset/labels.csv `
+  --model-type random_forest `
+  --n-estimators 300 `
+  --output models/posture_classifier.joblib
+```
+
+El script:
+
+- usa exactamente las mismas features que `src/posture.py`;
+- separa train/validacion por `session_id` (`GroupShuffleSplit`) para no
+  inflar las metricas con frames casi iguales;
+- imprime accuracy, macro-F1, precision/recall por clase y matriz de confusion;
+- guarda el modelo y un `.metrics.json` con el esquema y los metadatos.
+
+Con datos reales, empieza con SVM RBF. Si las clases se confunden por
+desbalance, prueba `--model-type random_forest` o ajusta `--C`, `--gamma` y
+`--test-size`. Necesitas al menos 2 muestras por clase, pero para algo util
+apunta a **cientos de frames por clase y varias sesiones**.
+
+### 9.4 Probar el modelo
+
+```powershell
+.\.venv\Scripts\python.exe main.py --source 0 `
+  --posture-model models/posture_classifier.joblib
+```
+
+El HUD mostrara `Fuente: SVM` o `RandomForest` y la confianza. Si un frame no
+supera `PostureConfig.min_confidence` (0.45), la prediccion pasa a `unknown`.
+La etiqueta visible se estabiliza con `PostureConfig.confirm_frames`.
+
+Si no hay modelo, el monitor usa la heuristica geometrica y lo indica como
+`Fuente: heuristica`. Para forzarla aunque exista un modelo:
+
+```powershell
+.\.venv\Scripts\python.exe main.py --source 0 --no-posture-model
+```
+
+### 9.5 Demo sintetica (solo integracion)
+
+```powershell
+.\.venv\Scripts\python.exe training\train_posture_classifier.py --demo `
+  --output models/posture_demo.joblib
+```
+
+Genera datos artificiales y un modelo marcado como `synthetic_demo`. Sirve para
+comprobar que el pipeline carga el `.joblib`, pero **no debe usarse con la
+persona real**. Vuelve a entrenar con datos etiquetados de la habitacion.
+
+### 9.6 Calibrar el flujo optico
+
+No hay modelo que entrenar. Graba caidas simuladas **seguras** (sobre colchon o
+con asistencia) y revisa en `features.csv` las columnas
+`flow_vertical_body_heights_s`, `flow_peak_body_heights_s` y
+`flow_fall_pattern`. Ajusta los umbrales sin tocar el codigo:
+
+```powershell
+.\.venv\Scripts\python.exe main.py --source 0 `
+  --fall-peak-speed 1.60 --fall-stop-speed 0.35
+```
+
+Empieza con los valores por defecto y sube el pico si hay falsos positivos al
+sentarse rapido; bajalo si las caidas reales no alcanzan el umbral. El flujo
+puede fallar ante una caida hacia la camara, poca textura o movimiento de
+camara. Revisa siempre la imagen antes de actuar.
+
+## 10. Notas sobre NVIDIA, CUDA y cuDNN (solo fase futura)
 
 No instales nada de esto para el modelo actual. Esta seccion es para cuando se
 incorpore un modelo profundo (por ejemplo, estimacion de pose o deteccion de
@@ -389,7 +538,7 @@ Orden recomendado en un PC con NVIDIA:
 
 Para **este proyecto fase 1**, ignora esta seccion: CPU es suficiente.
 
-## 10. Solucion de problemas
+## 11. Solucion de problemas
 
 | Sintoma | Causa probable / solucion |
 |---|---|
@@ -403,7 +552,7 @@ Para **este proyecto fase 1**, ignora esta seccion: CPU es suficiente.
 | `joblib` advierte/falla al cargar | El archivo esta corrupto o fue creado con otra version; reentrena. |
 | Se pierde la sesion de Colab | Vuelve a ejecutar; descarga el modelo a Drive apenas termine. |
 
-## 11. Seguridad
+## 12. Seguridad
 
 `joblib.load` puede ejecutar codigo si el archivo es malicioso. Carga solo
 modelos que entrenaste tu o que vienen de una fuente confiable. No publiques
